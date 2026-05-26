@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { initializeApp } from "firebase/app";
+import { doc, getFirestore, onSnapshot, serverTimestamp, setDoc } from "firebase/firestore";
 import { motion } from "framer-motion";
 import {
   Home,
@@ -15,7 +17,22 @@ import {
   Save,
 } from "lucide-react";
 
-const STORAGE_KEY = "nihao_payback_app_v3";
+const LOCAL_FALLBACK_KEY = "nihao_payback_app_local_fallback_v1";
+const VIEWER_STORAGE_KEY = "nihao_payback_viewer_v1";
+
+const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+};
+
+const hasFirebaseConfig = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId);
+const firebaseApp = hasFirebaseConfig ? initializeApp(firebaseConfig) : null;
+const db = firebaseApp ? getFirestore(firebaseApp) : null;
+const groupDocRef = db ? doc(db, "groups", "main") : null;
 
 const defaultMembers = [
   { id: "m1", name: "胡", color: "from-blue-500 to-cyan-500", joinedAt: "2026-05-26", active: true },
@@ -195,13 +212,39 @@ function getViewerSummary(viewerId, settlements) {
 
 function loadState() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(LOCAL_FALLBACK_KEY);
     if (!raw) return null;
     return JSON.parse(raw);
   } catch {
     return null;
   }
 }
+
+function loadViewerId() {
+  try {
+    return localStorage.getItem(VIEWER_STORAGE_KEY) || defaultMembers[0].id;
+  } catch {
+    return defaultMembers[0].id;
+  }
+}
+
+async function saveCloudState(nextMembers, nextExpenses) {
+  if (!groupDocRef) {
+    localStorage.setItem(LOCAL_FALLBACK_KEY, JSON.stringify({ members: nextMembers, expenses: nextExpenses }));
+    return;
+  }
+
+  await setDoc(
+    groupDocRef,
+    {
+      members: nextMembers,
+      expenses: nextExpenses,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
 
 function ViewerSwitcher({ members, viewerId, setViewerId }) {
   return (
@@ -222,13 +265,20 @@ function ViewerSwitcher({ members, viewerId, setViewerId }) {
   );
 }
 
-function AppShell({ children, activeTab, setActiveTab, members, viewerId, setViewerId }) {
+function AppShell({ children, activeTab, setActiveTab, members, viewerId, setViewerId, syncStatus }) {
   const tabs = [
     { id: "home", label: "首頁", icon: Home },
     { id: "group", label: "群組", icon: Users },
     { id: "add", label: "記帳", icon: ReceiptText },
     { id: "settle", label: "結算", icon: WalletCards },
   ];
+
+  const statusText = {
+    synced: "Firebase 已同步",
+    connecting: "Firebase 連線中",
+    local: "尚未設定 Firebase，目前使用本機資料",
+    error: "Firebase 同步失敗，請檢查 Firestore Rules 或環境變數",
+  }[syncStatus] || "Firebase 狀態確認中";
 
   return (
     <div className="min-h-screen bg-[radial-gradient(circle_at_top,_#e0f2fe,_#f8fafc_38%,_#ffffff)] text-slate-950">
@@ -248,8 +298,11 @@ function AppShell({ children, activeTab, setActiveTab, members, viewerId, setVie
           </Button>
         </header>
 
-        <div className="mb-4">
+        <div className="mb-4 space-y-2">
           <ViewerSwitcher members={members} viewerId={viewerId} setViewerId={setViewerId} />
+          <div className="rounded-xl bg-white/70 px-3 py-2 text-xs font-bold text-slate-600 shadow-sm">
+            {statusText}
+          </div>
         </div>
 
         <main className="flex-1">{children}</main>
@@ -908,20 +961,54 @@ export default function QianQianApp() {
   const [activeTab, setActiveTab] = useState("home");
   const [members, setMembers] = useState(defaultMembers);
   const [expenses, setExpenses] = useState(defaultExpenses);
-  const [viewerId, setViewerId] = useState(defaultMembers[0].id);
+  const [viewerId, setViewerId] = useState(loadViewerId());
+  const [syncStatus, setSyncStatus] = useState(hasFirebaseConfig ? "connecting" : "local");
 
   useEffect(() => {
-    const saved = loadState();
-    if (saved?.members?.length && Array.isArray(saved.expenses)) {
-      setMembers(saved.members);
-      setExpenses(saved.expenses);
-      setViewerId(saved.viewerId || saved.members[0].id);
+    if (!groupDocRef) {
+      const saved = loadState();
+      if (saved?.members?.length && Array.isArray(saved.expenses)) {
+        setMembers(saved.members);
+        setExpenses(saved.expenses);
+      }
+      return;
     }
+
+    setSyncStatus("connecting");
+
+    const unsubscribe = onSnapshot(
+      groupDocRef,
+      async (snapshot) => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          setMembers(Array.isArray(data.members) && data.members.length ? data.members : defaultMembers);
+          setExpenses(Array.isArray(data.expenses) ? data.expenses : []);
+          setSyncStatus("synced");
+          return;
+        }
+
+        try {
+          await saveCloudState(defaultMembers, defaultExpenses);
+          setMembers(defaultMembers);
+          setExpenses(defaultExpenses);
+          setSyncStatus("synced");
+        } catch (error) {
+          console.error("Create cloud state error:", error);
+          setSyncStatus("error");
+        }
+      },
+      (error) => {
+        console.error("Firebase sync error:", error);
+        setSyncStatus("error");
+      }
+    );
+
+    return () => unsubscribe();
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ members, expenses, viewerId }));
-  }, [members, expenses, viewerId]);
+    localStorage.setItem(VIEWER_STORAGE_KEY, viewerId);
+  }, [viewerId]);
 
   useEffect(() => {
     if (!members.some((member) => member.id === viewerId)) {
@@ -932,7 +1019,7 @@ export default function QianQianApp() {
   const balances = useMemo(() => calculateBalances(members, expenses), [members, expenses]);
   const settlements = useMemo(() => calculateSettlements(members, balances), [members, balances]);
 
-  const addMember = (name) => {
+  const addMember = async (name) => {
     const palette = [
       "from-violet-500 to-purple-500",
       "from-amber-500 to-orange-500",
@@ -947,35 +1034,70 @@ export default function QianQianApp() {
       joinedAt: today(),
       active: true,
     };
-    setMembers((prev) => [...prev, member]);
+    const nextMembers = [...members, member];
+    setMembers(nextMembers);
+    try {
+      await saveCloudState(nextMembers, expenses);
+    } catch (error) {
+      console.error("Add member error:", error);
+      setSyncStatus("error");
+    }
   };
 
-  const renameMember = (memberId, name) => {
-    setMembers((prev) => prev.map((member) => (member.id === memberId ? { ...member, name } : member)));
+  const renameMember = async (memberId, name) => {
+    const nextMembers = members.map((member) => (member.id === memberId ? { ...member, name } : member));
+    setMembers(nextMembers);
+    try {
+      await saveCloudState(nextMembers, expenses);
+    } catch (error) {
+      console.error("Rename member error:", error);
+      setSyncStatus("error");
+    }
   };
 
-  const deleteMember = (memberId) => {
+  const deleteMember = async (memberId) => {
     const hasExpense = expenses.some((expense) => expense.payerId === memberId || expense.participantIds.includes(memberId));
     if (hasExpense) {
       alert("此成員已有支出紀錄，為避免歷史帳目錯亂，不能直接刪除。正式版可改為『標記離開』。");
       return;
     }
-    setMembers((prev) => prev.filter((member) => member.id !== memberId));
+    const nextMembers = members.filter((member) => member.id !== memberId);
+    setMembers(nextMembers);
+    try {
+      await saveCloudState(nextMembers, expenses);
+    } catch (error) {
+      console.error("Delete member error:", error);
+      setSyncStatus("error");
+    }
   };
 
-  const addExpense = (expense) => {
-    setExpenses((prev) => [
+  const addExpense = async (expense) => {
+    const nextExpenses = [
       {
         id: `e-${Date.now()}`,
         ...expense,
       },
-      ...prev,
-    ]);
-    setActiveTab("home");
+      ...expenses,
+    ];
+    setExpenses(nextExpenses);
+    try {
+      await saveCloudState(members, nextExpenses);
+      setActiveTab("home");
+    } catch (error) {
+      console.error("Add expense error:", error);
+      setSyncStatus("error");
+    }
   };
 
-  const deleteExpense = (expenseId) => {
-    setExpenses((prev) => prev.filter((expense) => expense.id !== expenseId));
+  const deleteExpense = async (expenseId) => {
+    const nextExpenses = expenses.filter((expense) => expense.id !== expenseId);
+    setExpenses(nextExpenses);
+    try {
+      await saveCloudState(members, nextExpenses);
+    } catch (error) {
+      console.error("Delete expense error:", error);
+      setSyncStatus("error");
+    }
   };
 
   const markAllPaid = () => {
@@ -983,7 +1105,14 @@ export default function QianQianApp() {
   };
 
   return (
-    <AppShell activeTab={activeTab} setActiveTab={setActiveTab} members={members} viewerId={viewerId} setViewerId={setViewerId}>
+    <AppShell
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+      members={members}
+      viewerId={viewerId}
+      setViewerId={setViewerId}
+      syncStatus={syncStatus}
+    >
       {activeTab === "home" && <HomePage members={members} expenses={expenses} balances={balances} settlements={settlements} viewerId={viewerId} setActiveTab={setActiveTab} deleteExpense={deleteExpense} />}
       {activeTab === "group" && <GroupPage members={members} expenses={expenses} balances={balances} addMember={addMember} renameMember={renameMember} deleteMember={deleteMember} setActiveTab={setActiveTab} />}
       {activeTab === "add" && <AddExpensePage members={members} addExpense={addExpense} />}
